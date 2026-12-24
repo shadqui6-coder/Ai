@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Relay">
+<title>Relay</title>
+<style>
+:root{--bg:#eef2f6;--card:#fff;--ink:#14202b;--mute:#566777;--me:#1d5c96;--line:#cbd6e0;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#10171e;--card:#1b2530;--ink:#e8eef4;--mute:#9db0c0;--me:#2d6da8;--line:#31404e}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:17px/1.45 -apple-system,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header,footer{display:flex;gap:8px;padding:10px 12px;align-items:center}header{border-bottom:1px solid var(--line)}header b{flex:1}
+button{font:inherit;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);padding:7px 12px}
+#log{flex:1;overflow-y:auto;padding:12px}
+.m{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;padding:10px 13px;border-radius:14px;background:var(--card);max-width:92%}
+.u{background:var(--me);color:#fff;margin-left:auto;width:fit-content}
+small{display:block;color:var(--mute);margin-top:6px;font-size:13px}
+textarea,input{font:inherit;width:100%;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);padding:8px}
+textarea{resize:none}
+#set{display:none;overflow-y:auto;padding:12px;flex:1}label{display:block;margin:0 0 12px}
+</style></head><body>
+<header><b>Relay</b><button id="keys">Keys</button><button id="wipe">New chat</button></header>
+<div id="log"></div>
+<div id="set">
+<p>Keys stay in this browser. Only each provider receives its own key.</p>
+<label>Gemini key<input id="gk" type="password"></label>
+<label>Gemini models, best first<input id="gm"></label>
+<label>Groq key<input id="qk" type="password"></label>
+<label>Groq models<input id="qm"></label>
+<label>OpenRouter key<input id="ok" type="password"></label>
+<label>OpenRouter models<input id="om"></label>
+<button id="save">Save</button>
+</div>
+<footer><textarea id="box" rows="2" placeholder="Message"></textarea><button id="send">Send</button></footer>
+<script>
+const $=id=>document.getElementById(id);
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const store=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{alert("This phone couldn't save. Copy anything important.")}};
+const cfg=Object.assign({gk:"",qk:"",ok:"",gm:"gemini-2.5-flash, gemini-3.8-flash, gemini-3.5-flash-lite",qm:"openai/gpt-oss-120b, openai/gpt-oss-20b",om:"openrouter/free"},load("cfg",{}));
+let chat=load("chat",[]),memo=load("memo",{text:"",upto:0}),busy=false;
+
+function add(m){const d=document.createElement("div");d.className="m"+(m.role==="user"?" u":"");d.textContent=m.text;
+ if(m.by){const s=document.createElement("small");s.textContent=m.by;d.append(s)}$("log").append(d);$("log").scrollTop=1e9;return d}
+function draw(){$("log").textContent="";chat.forEach(add);if(!chat.length)add({text:"Tap Keys, paste at least one key, then start chatting."})}
+
+async function post(url,headers,body){
+ const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json",...headers},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok)throw Object.assign(new Error(j.error?.message||"error "+r.status),{status:r.status});return j}
+
+async function gemini(model,sys,msgs,search){
+ const j=await post(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,{"x-goog-api-key":cfg.gk},{
+  systemInstruction:{parts:[{text:sys}]},
+  contents:msgs.map(m=>({role:m.role==="user"?"user":"model",parts:[{text:m.text}]})),
+  ...(search&&{tools:[{google_search:{}}]})});
+ const c=j.candidates?.[0];
+ return {text:c?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||"").join(""),
+  searched:!!c?.groundingMetadata?.webSearchQueries,links:c?.groundingMetadata?.groundingChunks?.map(x=>x.web?.uri).filter(Boolean)}}
+
+async function openai(url,key,model,sys,msgs,search){
+ const j=await post(url,{Authorization:"Bearer "+key},{model,
+  messages:[{role:"system",content:sys},...msgs.map(m=>({role:m.role,content:m.text}))],
+  ...(search&&{tools:[{type:"browser_search"}]})});
+ const m=j.choices?.[0]?.message;
+ return {text:m?.content,searched:!!m?.executed_tools?.length}}
+
+async function relay(sys,msgs){
+ const list=s=>s.split(",").map(x=>x.trim()).filter(Boolean),errors=[];
+ const chain=[];
+ if(cfg.gk)list(cfg.gm).forEach(m=>chain.push(["Gemini",m,true,s=>gemini(m,sys,msgs,s)]));
+ if(cfg.qk)list(cfg.qm).forEach(m=>chain.push(["Groq",m,m.includes("gpt-oss"),s=>openai("https://api.groq.com/openai/v1/chat/completions",cfg.qk,m,sys,msgs,s)]));
+ if(cfg.ok)list(cfg.om).forEach(m=>chain.push(["OpenRouter",m,false,s=>openai("https://openrouter.ai/api/v1/chat/completions",cfg.ok,m,sys,msgs,s)]));
+ if(!chain.length)throw new Error("Add a key first (tap Keys).");
+ for(const search of [true,false])for(const [name,model,can,run] of chain){
+  if(search&&!can)continue;
+  try{const a=await run(search);if(!a.text)throw new Error("empty reply");
+   a.by=`${name}, ${model}${a.searched?", searched the web":search?"":", no web search"}`;
+   if(a.links?.length)a.text+="\n\nSources:\n"+a.links.slice(0,3).join("\n");return a}
+  catch(e){errors.push(`${name} ${model}: ${e.message.slice(0,120)}`)}}
+ throw new Error("Every option failed. If these are limit errors, try later.\n"+errors.join("\n"))}
+
+async function context(){
+ let start=chat.length-1,size=0;
+ while(start>=0&&size+chat[start].text.length<10000)size+=chat[start--].text.length;
+ start=Math.min(start+1,chat.length-1);
+ while(start<chat.length-1&&chat[start].role!=="user")start++;
+ if(start-memo.upto>5){try{
+   const old=chat.slice(memo.upto,start).map(m=>m.role+": "+m.text.slice(0,600)).join("\n").slice(-7000);
+   const a=await relay("Update the summary of a conversation. Keep facts, decisions and open questions. Under 250 words.",[{role:"user",text:"Summary so far: "+memo.text+"\n\nNew messages:\n"+old}]);
+   memo={text:a.text.slice(0,2000),upto:start};store("memo",memo)}catch{}}
+ return chat.slice(start)}
+
+async function send(){
+ const t=$("box").value.trim();if(!t||busy)return;
+ busy=true;$("send").disabled=$("wipe").disabled=true;
+ if(!chat.length)$("log").textContent="";
+ const u={role:"user",text:t};chat.push(u);add(u);$("box").value="";
+ const wait=add({text:"Thinking…"});
+ try{const msgs=await context();
+  const a=await relay(`You are a helpful assistant. Today is ${new Date().toDateString()}. Search the web for current facts when you can, and say when you can't check.${memo.text?"\nEarlier in this chat: "+memo.text:""}`,msgs);
+  const m={role:"assistant",text:a.text,by:a.by};chat.push(m);store("chat",chat);wait.remove();add(m)}
+ catch(e){chat.pop();draw();add({text:e.message});$("box").value=t}
+ busy=false;$("send").disabled=$("wipe").disabled=false}
+
+function panel(open){$("set").style.display=open?"block":"none";$("log").style.display=open?"none":"block"}
+$("keys").onclick=()=>{for(const k in cfg)$(k).value=cfg[k];panel($("set").style.display!=="block")};
+$("save").onclick=()=>{for(const k in cfg)cfg[k]=$(k).value.trim();store("cfg",cfg);panel(false)};
+let armed=0;$("wipe").onclick=()=>{if(Date.now()-armed>3000){armed=Date.now();$("wipe").textContent="Tap to erase";setTimeout(()=>$("wipe").textContent="New chat",3000);return}
+ chat=[];memo={text:"",upto:0};store("chat",chat);store("memo",memo);$("wipe").textContent="New chat";draw()};
+$("send").onclick=send;draw();
+</script></body></html>
